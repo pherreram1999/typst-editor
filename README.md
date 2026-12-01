@@ -391,6 +391,7 @@ Los accesos se revisan, editan y revocan en **Agentes**. Los tokens se guardan s
 | `create_project` | escritura | vacío o como copia de una plantilla o de otro proyecto |
 | `update_project` | escritura | nombre o archivo principal (solo el propietario) |
 | `list_files`, `read_file`, `search_files` | lectura | archivos, lectura por líneas numeradas, búsqueda (texto o regex) |
+| `read_document` | lectura | texto fuente del documento completo (principal + `#include` en orden de lectura, con una cabecera por archivo), por trozos (`offset`/`next_offset`, `max_bytes`; `line_numbers`, `all`) |
 | `write_file`, `edit_file`, `insert_text` | escritura | crear/reescribir, reemplazo exacto de un fragmento, insertar en una línea |
 | `rename_file`, `delete_file` | escritura | mover o borrar (no el archivo principal) |
 | `upload_file`, `create_upload_url`, `upload_from_url` | escritura | subir en base64, con un enlace de un solo uso (`curl -T`) o desde una URL https pública |
@@ -424,6 +425,7 @@ Todas las rutas van bajo `/api` y usan `Authorization: Bearer <token>`. La excep
 | POST | `/projects/{id}/upload` | con acceso; multipart `file` (máx. 20 MB), `dir`, `path` (reemplazar un archivo existente), `optimize=1` (imágenes sin pérdida) |
 | POST | `/projects/{id}/images/optimize` | con acceso; `{path}` → optimiza sin pérdida una imagen PNG/JPEG |
 | GET | `/projects/{id}/raw?path=` | con acceso |
+| GET | `/projects/{id}/source` | con acceso → texto fuente del documento completo en orden de lectura: JSON `{main_file, files, missing, total_bytes, offset, next_offset, truncated, text}` por trozos (`offset`, `limit`: 1 MiB por defecto, máx. 8 MiB); `stream=1` → `text/plain` completo, enviado archivo a archivo (`download=1` lo descarga); `all=1` añade los `.typ` no incluidos, `line_numbers=1` numera las líneas |
 | GET | `/projects/{id}/preview` | con acceso → `{ok, rev, pages[{hash, width, height}], diagnostics}` |
 | GET | `/projects/{id}/preview/sync` | con acceso → `{rev, points[{page, y, file, line, col}]}` (vista previa ↔ código) |
 | GET | `/projects/{id}/preview/pages/{hash}` | con acceso → SVG de una página (gzip; inmutable, se guarda en caché) |

@@ -505,6 +505,52 @@ func (s *Server) addFileTools(srv *mcp.Server) {
 			return textResult("%s\n%s", head, body), nil, nil
 		})
 
+	type docIn struct {
+		ProjectID   int64 `json:"project_id" jsonschema:"ID del proyecto"`
+		Offset      int   `json:"offset,omitempty" jsonschema:"byte desde el que leer (usa el next_offset de la llamada anterior; por defecto 0)"`
+		MaxBytes    int   `json:"max_bytes,omitempty" jsonschema:"tamaño máximo del trozo en bytes (por defecto 100000, máximo 2000000); se corta al final de una línea"`
+		LineNumbers bool  `json:"line_numbers,omitempty" jsonschema:"numerar las líneas de cada archivo (útil para insert_text)"`
+		All         bool  `json:"all,omitempty" jsonschema:"añadir al final los .typ que no se incluyen desde el principal (plantillas, configuración)"`
+	}
+	tool(s, srv, &mcp.Tool{Name: "read_document",
+		Description: "Lee el texto fuente del documento completo en orden de lectura: el archivo principal y cada #include en el orden en que aparece, " +
+			"unidos y separados por una cabecera «// ==== ruta (N líneas) ====». Es el contenido actual (incluido lo que otros estén escribiendo). " +
+			"Documentos grandes: llama de nuevo con offset = next_offset hasta que no quede nada. Para editar, usa la ruta de la cabecera con edit_file.",
+		Annotations: readOnly("Leer documento")},
+		func(ctx context.Context, c *mcpCaller, in docIn) (*mcp.CallToolResult, any, error) {
+			p, err := s.project(ctx, c, in.ProjectID, false)
+			if err != nil {
+				return nil, nil, err
+			}
+			d, err := s.documentSource(p, in.All, in.LineNumbers)
+			if err != nil {
+				return nil, nil, apiMessage(err)
+			}
+			if in.Offset < 0 || int64(in.Offset) > d.Total {
+				return textResult("offset %d fuera del documento (%d bytes).", in.Offset, d.Total), nil, nil
+			}
+			limit := in.MaxBytes
+			if limit <= 0 {
+				limit = 100_000
+			}
+			chunk, next := sourceChunk(d.String(), in.Offset, min(limit, textMaxBytes))
+			var head strings.Builder
+			if in.Offset == 0 {
+				fmt.Fprintf(&head, "Documento %s: %d archivos, %d bytes.\n", d.MainFile, len(d.Files), d.Total)
+				for _, f := range d.Files {
+					fmt.Fprintf(&head, "  %s — %d líneas, desde el byte %d\n", f.Path, f.Lines, f.Offset)
+				}
+				if len(d.Missing) > 0 {
+					fmt.Fprintf(&head, "No encontrados (#include): %s\n", strings.Join(d.Missing, ", "))
+				}
+			}
+			fmt.Fprintf(&head, "Bytes %d-%d de %d.", in.Offset, next, d.Total)
+			if int64(next) < d.Total {
+				fmt.Fprintf(&head, " Hay más: continúa con offset %d.", next)
+			}
+			return textResult("%s\n\n%s", head.String(), chunk), nil, nil
+		})
+
 	type searchIn struct {
 		ProjectID     int64  `json:"project_id" jsonschema:"ID del proyecto"`
 		Pattern       string `json:"pattern" jsonschema:"texto a buscar (o expresión regular RE2 si regex es true)"`

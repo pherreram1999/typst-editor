@@ -49,6 +49,7 @@ Flujo habitual: list_projects → list_files → read_file → edit_file / write
 - Las ediciones se aplican en vivo: si alguien tiene el archivo abierto en el navegador verá el cambio al instante.
 - Prefiere edit_file (reemplazo exacto de un fragmento) a reescribir archivos enteros.
 - Tras editar, usa compile para ver errores y advertencias con archivo:línea, y render_pages para revisar el resultado visual.
+- read_document devuelve todo el texto fuente del documento (principal + #include, en orden) por trozos; úsalo para leer el documento entero en vez de read_file archivo por archivo.
 - page_source indica qué archivo y línea generan cada bloque de una página.
 - Para subir archivos grandes desde tu máquina usa create_upload_url (y curl -T); para descargarlos, la URL de download_file.`
 

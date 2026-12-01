@@ -169,6 +169,23 @@ func loadSources(root, main string) ([]source, error) {
 	return srcs, nil
 }
 
+// Includes devuelve, en orden de aparición, las rutas de los #include literales
+// de src resueltas desde el archivo from (relativas a la raíz del proyecto;
+// una ruta que empieza por «/» es relativa a la raíz). Mismo criterio que
+// loadSources.
+func Includes(from, src string) []string {
+	var out []string
+	for _, inc := range includes(src) {
+		if strings.HasPrefix(inc, "/") {
+			inc = path.Clean(strings.TrimPrefix(inc, "/"))
+		} else {
+			inc = path.Join(path.Dir(from), inc)
+		}
+		out = append(out, inc)
+	}
+	return out
+}
+
 var includeRe = regexp.MustCompile(`(?:^|[^\w-])include\s*\(?\s*"([^"]+)"`)
 
 // includes devuelve, en orden, las rutas de los include con cadena literal de

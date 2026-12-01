@@ -135,6 +135,7 @@ func (s *Server) Routes() http.Handler {
 	shared("POST /api/projects/{id}/files", s.createFile)
 	shared("DELETE /api/projects/{id}/files", s.deleteFile)
 	shared("GET /api/projects/{id}/raw", s.rawFile)
+	shared("GET /api/projects/{id}/source", s.projectSource)
 	shared("POST /api/projects/{id}/upload", s.uploadFile)
 	shared("POST /api/projects/{id}/images/optimize", s.optimizeImage)
 	shared("GET /api/projects/{id}/preview", s.preview)
