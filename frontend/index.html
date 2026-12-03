@@ -6,14 +6,30 @@
     <meta name="theme-color" content="#1e40af" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <title>nullpointer editor</title>
+    <title>nullpointer writer</title>
     <link rel="icon" type="image/svg+xml" href="/src/assets/icon.svg" />
+    <!-- App instalable (PWA): ver public/manifest.webmanifest y src/sw/sw.js -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="nullpointer" />
+    <meta name="application-name" content="nullpointer writer" />
+    <meta name="description" content="Editor colaborativo de documentos Typst, también sin conexión." />
     <script>
       // Aplicar el tema guardado antes de pintar (ver src/lib/theme.svelte.js).
       try {
         const t = localStorage.getItem('typsteditor.theme')
         if (t === 'dark' || t === 'solarized') document.documentElement.dataset.theme = t
       } catch {}
+      // iOS amplía la página al enfocar un texto de menos de 16 px (el editor
+      // es contenteditable y su letra la elige cada usuario). maximum-scale=1
+      // lo evita; iOS sigue permitiendo ampliar con los dedos. Solo en iOS:
+      // en Android sí bloquearía el zoom, y ahí no hace falta.
+      if (/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+        const v = document.querySelector('meta[name=viewport]')
+        v.content += ', maximum-scale=1'
+      }
     </script>
   </head>
   <body>

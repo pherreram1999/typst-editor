@@ -53,8 +53,15 @@ if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
 fi
 
 echo "==> Compilando $IMAGE:$version (commit $commit, MS_FONTS=$MS_FONTS)"
+# Bunny Magic Containers solo acepta linux/amd64, y sin attestations
+# (provenance/SBOM) el registro guarda un manifiesto simple en lugar de un
+# índice OCI con una entrada «unknown/unknown», que algunas plataformas no
+# saben resolver.
 docker build \
   --pull \
+  --platform linux/amd64 \
+  --provenance=false \
+  --sbom=false \
   --build-arg MS_FONTS="$MS_FONTS" \
   --label org.opencontainers.image.title=typst-extend \
   --label org.opencontainers.image.version="$version" \

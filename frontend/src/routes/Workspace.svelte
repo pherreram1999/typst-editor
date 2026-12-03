@@ -9,9 +9,13 @@
   import Sheet from '../lib/Sheet.svelte'
   import { downloadPdf, downloadZip, sharePdf, canSharePdf, pdfError } from '../lib/workspace/exporting.js'
   import { CollabSession } from '../lib/editor/collab-client.js'
+  import { Tinymist, lspEnabled, saveLspEnabled } from '../lib/lsp/tinymist.js'
+  import { cacheProjectTexts } from '../lib/offline/prefetch.js'
+  import { network } from '../lib/offline/network.svelte.js'
   import { relativePath, figureLabel, mediaSnippet, resolvePath, escapeString } from '../lib/editor/snippets.js'
   import EditorToolbar from '../lib/editor/EditorToolbar.svelte'
   import { savedMargin, saveMargin } from '../lib/editor/marginGuide.js'
+  import FontSizeControl from '../lib/editor/FontSizeControl.svelte'
   import { spellEnabled, saveSpellEnabled } from '../lib/spell/speller.js'
   import { spellable } from '../lib/editor/spellcheck.js'
   import * as cmd from '../lib/editor/commands.js'
@@ -20,6 +24,7 @@
   import ProblemsPanel from '../lib/workspace/ProblemsPanel.svelte'
   import ShareModal from '../lib/workspace/ShareModal.svelte'
   import FileTree from '../lib/workspace/FileTree.svelte'
+  import Outline from '../lib/workspace/Outline.svelte'
   import OptimizeModal from '../lib/workspace/OptimizeModal.svelte'
   import ImageModal from '../lib/workspace/ImageModal.svelte'
   import ImageLightbox from '../lib/workspace/ImageLightbox.svelte'
@@ -40,6 +45,7 @@
   let loadError = $state('')
   let currentPath = $state('')
   let status = $state('connecting') // connecting | online | offline | closed
+  let editorReady = $state(false) // el archivo abierto ya tiene texto (del servidor o de la copia local)
   let users = $state([])
   let refreshKey = $state(0)
   // Vista previa en el navegador: versión del texto del archivo abierto y
@@ -104,10 +110,14 @@
   // ---------- carga ----------
   async function loadProject() {
     project = await api.getProject(id)
+    if (tinymist && tinymist.mainFile !== project.main_file) tinymist.pin(project.main_file)
+    startLsp()
   }
   async function loadFiles() {
     const r = await api.listFiles(id)
     files = r.files
+    // Copia local de los archivos de texto para poder abrirlos sin conexión.
+    if (!guest && !project?.read_only && network.online) cacheProjectTexts(session.user.id, id, files, currentPath)
     if (currentPath && !files.some((f) => f.path === currentPath)) currentPath = ''
     if (!currentPath) currentPath = files.some((f) => f.path === project.main_file) ? project.main_file : (files.find((f) => f.editable)?.path ?? '')
   }
@@ -127,17 +137,34 @@
     if (!host || !path) return
     host.replaceChildren()
     status = 'connecting'
+    editorReady = false
+    cursorLine = 1
     const s = new CollabSession({
       projectId: id,
       path,
       parent: host,
       readOnly: project?.read_only,
-      onState: (st) => (fmt = cmd.activeFormats(st)),
-      onDocChange: () => liveVersion++,
+      // Copia local para editar sin conexión (no para invitados).
+      draftUser: guest ? null : session.user.id,
+      onState: (st) => {
+        fmt = cmd.activeFormats(st)
+        cursorLine = st.doc.lineAt(st.selection.main.head).number
+      },
+      onDocChange: () => {
+        liveVersion++
+        editorReady = true
+        // Ir a la definición (Tinymist) esperaba este archivo.
+        if (lspWaiter?.path === path && s.view) {
+          lspWaiter.resolve(s.view)
+          lspWaiter = null
+        }
+      },
       onImage: () => insertImage(),
       onCite: () => openCite(),
       // «@» en el código: claves de la bibliografía, las más recientes primero.
       completeCite: citeCompletion(() => libraryItems()),
+      // Asistente de Typst (Tinymist): autocompletado, documentación, definiciones…
+      lsp: tinymist,
       // Tarjeta sobre image("…"): miniatura y acciones para cambiarla.
       imageHandlers: project?.read_only ? null : {
         resolve: (rel) => {
@@ -157,8 +184,9 @@
       // Archivos soltados en el código: se pregunta la carpeta.
       onFilesDrop: project?.read_only ? null : (list, at) => {
         editorDrag = 0
-        if (!uploader) return s.untrack(at)
-        uploader.addFiles(list, { folder: suggestFolder(list), insert: { path, at } })
+        const up = uploaderOnline()
+        if (!up) return s.untrack(at)
+        up.addFiles(list, { folder: suggestFolder(list), insert: { path, at } })
       },
       onCursorClick: ({ line }) => {
         if (tab === 'preview' && outputVisible) preview?.reveal(path, line)
@@ -193,7 +221,10 @@
           else invalidateText(id, msg.path)
           if (msg.files || /\.(bib|typ)$/i.test(msg.path ?? '')) libCache = null
           // Los cambios en el archivo abierto ya llegan por el editor.
-          if (msg.files || msg.path !== path) remoteKey++
+          if (msg.files || msg.path !== path) {
+            remoteKey++
+            scheduleLspRefresh()
+          }
           if (msg.files) {
             loadFiles().catch(() => {})
             loadProject().catch(() => {})
@@ -201,6 +232,7 @@
         }
       },
       onWarning: (m) => toast(m, 'error'),
+      onInfo: (m) => toast(m),
     })
     collab = s
     live = s
@@ -238,6 +270,17 @@
   // ---------- bibliografía ----------
   const isBib = $derived(/\.bib$/i.test(currentPath))
   let bibMode = $state(localStorage.getItem('typsteditor.bibmode') === 'code' ? 'code' : 'visual') // visual | code
+  // Pestaña del panel izquierdo: archivos | índice (títulos del documento).
+  let sideTab = $state(localStorage.getItem('typsteditor.sidetab') === 'outline' ? 'outline' : 'files')
+  let cursorLine = $state(1) // línea del cursor en el archivo abierto (sección actual del índice)
+  function setSideTab(k) {
+    sideTab = k
+    try {
+      localStorage.setItem('typsteditor.sidetab', k)
+    } catch {
+      /* sin almacenamiento */
+    }
+  }
   let bibFocus = $state('') // clave a mostrar al abrir el editor visual
   let bibEditor = $state()
   // Editor visual del .bib (no en solo lectura: escribe en el documento).
@@ -361,6 +404,23 @@
     }
   }
 
+  // Salta a un título del índice: en el editor (también en solo lectura) y, si
+  // la vista previa está a la vista, a su bloque. En el celular, leyendo, solo
+  // se mueve la vista previa sin pasar al editor.
+  function gotoHeading({ file, line }) {
+    filesOpen = false
+    const reading = mobile && pane === 'output'
+    if (!reading) {
+      if (file === currentPath) collab?.goto(line, 1)
+      else if (files.some((f) => f.path === file && f.editable)) {
+        pendingGoto = { line, column: 1 }
+        currentPath = file
+      } else return
+      pane = 'editor'
+    }
+    if (outputVisible && tab === 'preview') preview?.reveal(file, line)
+  }
+
   // ---------- archivos ----------
   let newFileOpen = $state(false)
   let newFilePath = $state('')
@@ -382,6 +442,17 @@
   }
 
   let uploader = $state() // UploadModal (openUpload / openReplace)
+  // Sin conexión no se suben ni optimizan imágenes (ni otros archivos): solo
+  // el texto se puede editar sin red.
+  const offline = $derived(!network.online || status === 'offline')
+  const offlineUpload = 'Sin conexión: no se pueden subir imágenes ni archivos hasta que vuelva la red'
+  function requireOnline() {
+    if (!offline) return true
+    toast(offlineUpload, 'error')
+    return false
+  }
+  // El UploadModal, solo con conexión.
+  const uploaderOnline = () => (requireOnline() ? uploader : null)
   // Uppy pesa ~280 KB: se carga aparte, después de abrir el proyecto.
   const uploadModal = import('../lib/workspace/UploadModal.svelte')
   let editorDrag = $state(0) // >0 mientras se arrastran archivos sobre el editor
@@ -392,6 +463,52 @@
     spellOn = on
     saveSpellEnabled(on)
     collab?.setSpell(on)
+  }
+
+  // ---------- asistente de Typst (Tinymist, LSP en WebAssembly) ----------
+  let lspOn = $state(lspEnabled())
+  let tinymist = null // uno por proyecto; se crea al cargar el proyecto
+  let lspWaiter = null // { path, resolve }: salto a otro archivo pendiente de abrir
+  let lspRefreshTimer = null
+  function startLsp() {
+    if (tinymist || !lspOn || !project || project.read_only) return
+    tinymist = new Tinymist({ projectId: id, mainFile: project.main_file, toast })
+    tinymist.displayFile = openForLsp
+    collab?.setLsp(tinymist)
+  }
+  function stopLsp() {
+    tinymist?.destroy()
+    tinymist = null
+    collab?.setLsp(null)
+  }
+  function setLsp(on) {
+    lspOn = on
+    saveLspEnabled(on)
+    if (on) startLsp()
+    else stopLsp()
+  }
+  // Otros cambiaron archivos que no están abiertos: Tinymist los vuelve a leer.
+  function scheduleLspRefresh() {
+    if (!tinymist) return
+    clearTimeout(lspRefreshTimer)
+    lspRefreshTimer = setTimeout(() => tinymist?.refresh(), 1500)
+  }
+  // Abre un archivo para ir a una definición y devuelve su editor.
+  function openForLsp(path) {
+    if (!files.some((f) => f.path === path && f.editable)) return Promise.resolve(null)
+    if (currentPath === path && collab?.loaded) return Promise.resolve(collab.view)
+    return new Promise((resolve) => {
+      lspWaiter?.resolve(null)
+      lspWaiter = { path, resolve }
+      currentPath = path
+      pane = 'editor'
+      setTimeout(() => {
+        if (lspWaiter?.resolve === resolve) {
+          lspWaiter = null
+          resolve(null)
+        }
+      }, 15000)
+    })
   }
 
   // ---------- imágenes: insertar (barra, Ctrl+Alt+I) o cambiar (tarjeta sobre image("…")) ----------
@@ -417,8 +534,9 @@
     imageTarget = null // ahora la posición es de la subida (se libera con onrelease)
     const ctx = target.mode === 'replace' ? { path: target.path, replace: { from: target.from, to: target.to } } : { path: target.path, at: target.at }
     const folder = target.mode === 'replace' && target.current.includes('/') ? target.current.slice(0, target.current.lastIndexOf('/')) : suggestFolder([{ type: 'image/png' }])
-    if (!uploader) return releaseTarget(target)
-    uploader.openInsertImage({ folder, insert: ctx })
+    const up = uploaderOnline()
+    if (!up) return releaseTarget(target)
+    up.openInsertImage({ folder, insert: ctx })
   }
   // Imagen elegida del proyecto en el diálogo.
   function chooseImage({ path: chosen, caption }) {
@@ -501,6 +619,10 @@
         return s.setMargin(arg)
       case 'spell':
         return setSpell(arg)
+      case 'lsp':
+        return setLsp(arg)
+      case 'format':
+        return tinymist?.format(v)
     }
   }
 
@@ -781,11 +903,19 @@
 
   onDestroy(() => {
     collab?.destroy()
+    clearTimeout(lspRefreshTimer)
+    tinymist?.destroy()
     lgQuery.removeEventListener('change', onLg)
   })
 
-  const statusLabel = { connecting: 'Conectando…', online: 'Sincronizado', offline: 'Sin conexión, reintentando…', closed: 'Cerrado' }
-  const statusColor = { connecting: 'bg-amber-500', online: 'bg-emerald-500', offline: 'bg-red-500', closed: 'bg-slate-400' }
+  const statusLabel = $derived({
+    connecting: 'Conectando…',
+    online: 'Sincronizado',
+    // Sin red se sigue editando: los cambios quedan en este equipo y se envían al volver.
+    offline: editorReady ? 'Sin conexión · cambios guardados en este equipo' : 'Sin conexión, reintentando…',
+    closed: 'Cerrado',
+  })
+  const statusColor = $derived({ connecting: 'bg-amber-500', online: 'bg-emerald-500', offline: editorReady ? 'bg-amber-500' : 'bg-red-500', closed: 'bg-slate-400' })
 </script>
 
 {#if loadError}
@@ -920,8 +1050,18 @@
       {#if showFiles && !mobile}
         <aside class="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-slate-50">
           <div class="flex items-center justify-between px-3 pt-3 pb-2">
-            <span class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Archivos</span>
-            <div class="flex gap-1 {readOnly ? 'hidden' : ''}">
+            <div class="flex rounded-lg bg-slate-100 p-0.5" role="tablist" aria-label="Panel lateral">
+              {#each [['files', 'Archivos'], ['outline', 'Índice']] as [k, label]}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sideTab === k}
+                  class="h-6 cursor-pointer rounded-md px-2.5 text-xs font-medium {sideTab === k ? 'bg-surface text-primary shadow-sm' : 'text-slate-500 hover:text-slate-900'}"
+                  onclick={() => setSideTab(k)}>{label}</button
+                >
+              {/each}
+            </div>
+            <div class="flex gap-1 {readOnly || sideTab !== 'files' ? 'hidden' : ''}">
               <button
                 type="button"
                 class="flex size-7 cursor-pointer items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 hover:text-slate-900"
@@ -937,24 +1077,25 @@
               </button>
               <button
                 type="button"
-                class="flex size-7 cursor-pointer items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 hover:text-slate-900"
-                onclick={() => uploader?.openUpload()}
-                title="Subir archivos (imágenes, fuentes, .bib…); también puedes soltarlos aquí"
+                class="flex size-7 cursor-pointer items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 hover:text-slate-900 {offline ? 'opacity-40' : ''}"
+                onclick={() => uploaderOnline()?.openUpload()}
+                title={offline ? offlineUpload : 'Subir archivos (imágenes, fuentes, .bib…); también puedes soltarlos aquí'}
                 aria-label="Subir archivos"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" /></svg>
               </button>
               <button
                 type="button"
-                class="flex size-7 cursor-pointer items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 hover:text-slate-900"
-                onclick={() => (optimizeOpen = true)}
-                title="Optimizar imágenes sin pérdida"
+                class="flex size-7 cursor-pointer items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 hover:text-slate-900 {offline ? 'opacity-40' : ''}"
+                onclick={() => requireOnline() && (optimizeOpen = true)}
+                title={offline ? 'Sin conexión: no se pueden optimizar imágenes' : 'Optimizar imágenes sin pérdida'}
                 aria-label="Optimizar imágenes"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9zM19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8zM5 3l.6 1.4L7 5l-1.4.6L5 7l-.6-1.4L3 5l1.4-.6z" /></svg>
               </button>
             </div>
           </div>
+          {#if sideTab === 'files'}
           <FileTree
             projectId={id}
             {files}
@@ -963,9 +1104,22 @@
             peopleIn={(path) => people.filter((p) => p.paths.includes(path) && p.user_id !== session.user.id)}
             onopen={openFile}
             onremove={readOnly ? null : removeFile}
-            onreplace={readOnly ? null : (f) => uploader?.openReplace(f.path)}
-            ondropfiles={readOnly ? null : (list, folder) => uploader?.addFiles(list, { folder, autostart: true })}
+            onreplace={readOnly ? null : (f) => uploaderOnline()?.openReplace(f.path)}
+            ondropfiles={readOnly ? null : (list, folder) => uploaderOnline()?.addFiles(list, { folder, autostart: true })}
           />
+          {:else}
+          <Outline
+            projectId={id}
+            {files}
+            mainFile={project.main_file}
+            {currentPath}
+            {live}
+            version={liveVersion}
+            refresh={remoteKey}
+            {cursorLine}
+            onjump={gotoHeading}
+          />
+          {/if}
         </aside>
       {/if}
 
@@ -1011,13 +1165,19 @@
             active={fmt}
             margin={marginCol}
             spell={spellable(currentPath) ? spellOn : null}
-            disabled={!current?.editable || status !== 'online'}
+            lsp={/\.typ$/i.test(currentPath) && !readOnly ? lspOn : null}
+            disabled={!current?.editable || !editorReady || status === 'closed'}
             labels={() => cmd.labelsIn(collab?.text ?? '')}
             onaction={onTool}
           />
         {/if}
         <div class="relative min-h-0 flex-1">
           <div bind:this={host} class="absolute inset-0 {bibVisual ? 'invisible' : ''}"></div>
+          {#if status === 'offline' && !editorReady && current?.editable}
+            <div class="absolute inset-0 z-10 flex items-center justify-center bg-surface p-6 text-center text-sm text-slate-500">
+              <p class="max-w-sm">Sin conexión. Este archivo todavía no está guardado en este equipo; se abrirá en cuanto vuelva la red.</p>
+            </div>
+          {/if}
           {#if bibVisual && live}
             <div class="absolute inset-0 z-10">
               {#key live}
@@ -1040,7 +1200,7 @@
         </div>
         {#if mobile && !isBib && current?.editable && !readOnly}
           <!-- Barra de formato del celular: abajo, justo sobre el teclado. -->
-          <EditorToolbar compact active={fmt} disabled={status !== 'online'} labels={() => cmd.labelsIn(collab?.text ?? '')} onaction={onTool} />
+          <EditorToolbar compact active={fmt} disabled={!editorReady || status === 'closed'} labels={() => cmd.labelsIn(collab?.text ?? '')} onaction={onTool} />
         {/if}
       </section>
 
@@ -1236,15 +1396,31 @@
       {:else}
       <div class="my-1.5 h-px bg-slate-200"></div>
       {/if}
-      <button type="button" class="flex min-h-13 w-full cursor-pointer items-center gap-4 px-5 py-2 text-left active:bg-slate-100 disabled:cursor-default disabled:opacity-45" onclick={() => fromMenu(() => (filesOpen = true))}>
+      <button type="button" class="flex min-h-13 w-full cursor-pointer items-center gap-4 px-5 py-2 text-left active:bg-slate-100 disabled:cursor-default disabled:opacity-45" onclick={() => fromMenu(() => (setSideTab('files'), (filesOpen = true)))}>
         <svg class="shrink-0 text-slate-500" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
         <span class="text-[15px] text-slate-900">Archivos del proyecto</span>
       </button>
+      <button type="button" class="flex min-h-13 w-full cursor-pointer items-center gap-4 px-5 py-2 text-left active:bg-slate-100 disabled:cursor-default disabled:opacity-45" onclick={() => fromMenu(() => (setSideTab('outline'), (filesOpen = true)))}>
+        <svg class="shrink-0 text-slate-500" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M8 12h12M12 18h8" /></svg>
+        <span class="text-[15px] text-slate-900">Índice del documento</span>
+      </button>
+      <div class="flex min-h-13 w-full items-center gap-4 py-1 pr-3 pl-5">
+        <svg class="shrink-0 text-slate-500" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20 9.5 5h1L16 20M6.2 14h7.6M17 9h5M19.5 6.5v5" /></svg>
+        <span class="min-w-0 flex-1"><span class="block text-[15px] text-slate-900">Tamaño de letra</span><span class="block text-xs text-slate-500">Se guarda en tu cuenta</span></span>
+        <FontSizeControl touch />
+      </div>
       {#if !readOnly && spellable(currentPath)}
         <button type="button" role="menuitemcheckbox" aria-checked={spellOn} class="flex min-h-13 w-full cursor-pointer items-center gap-4 px-5 py-2 text-left active:bg-slate-100" onclick={() => setSpell(!spellOn)}>
           <svg class="shrink-0 text-slate-500" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 14 4-10 4 10M5.5 10.5h5" /><path d="M3 19c1.5-1.3 3-1.3 4.5 0s3 1.3 4.5 0 3-1.3 4.5 0 3 1.3 4.5 0" /></svg>
           <span class="min-w-0 flex-1"><span class="block text-[15px] text-slate-900">Revisión ortográfica</span><span class="block text-xs text-slate-500">Toca una palabra subrayada para ver sugerencias</span></span>
           <span class="h-6 w-10 shrink-0 rounded-full p-0.5 transition-colors {spellOn ? 'bg-primary' : 'bg-slate-300'}" aria-hidden="true"><span class="block size-5 rounded-full bg-white shadow transition-transform {spellOn ? 'translate-x-4' : ''}"></span></span>
+        </button>
+      {/if}
+      {#if !readOnly && /\.typ$/i.test(currentPath)}
+        <button type="button" role="menuitemcheckbox" aria-checked={lspOn} class="flex min-h-13 w-full cursor-pointer items-center gap-4 px-5 py-2 text-left active:bg-slate-100" onclick={() => setLsp(!lspOn)}>
+          <svg class="shrink-0 text-slate-500" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z" /></svg>
+          <span class="min-w-0 flex-1"><span class="block text-[15px] text-slate-900">Asistente de Typst</span><span class="block text-xs text-slate-500">Autocompletado y documentación (usa más memoria)</span></span>
+          <span class="h-6 w-10 shrink-0 rounded-full p-0.5 transition-colors {lspOn ? 'bg-primary' : 'bg-slate-300'}" aria-hidden="true"><span class="block size-5 rounded-full bg-white shadow transition-transform {lspOn ? 'translate-x-4' : ''}"></span></span>
         </button>
       {/if}
       {#if pane === 'editor' && !isBib && current?.editable}
@@ -1285,8 +1461,18 @@
     <Sheet open={filesOpen} tall onclose={() => (filesOpen = false)}>
       {#snippet header()}
         <div class="flex h-12 items-center pr-2 pl-5">
-          <h2 class="flex-1 text-base font-semibold">Archivos</h2>
-          {#if !readOnly}
+          <div class="flex flex-1 rounded-lg bg-slate-100 p-0.5" role="tablist" aria-label="Panel lateral">
+            {#each [['files', 'Archivos'], ['outline', 'Índice']] as [k, label]}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === k}
+                class="h-9 flex-1 cursor-pointer rounded-md px-3 text-sm font-medium {sideTab === k ? 'bg-surface text-primary shadow-sm' : 'text-slate-500'}"
+                onclick={() => setSideTab(k)}>{label}</button
+              >
+            {/each}
+          </div>
+          {#if !readOnly && sideTab === 'files'}
           <button
             type="button"
             class="flex size-11 cursor-pointer items-center justify-center rounded-full text-slate-600 active:bg-slate-100"
@@ -1300,9 +1486,9 @@
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
           </button>
-          <button type="button" class="flex size-11 cursor-pointer items-center justify-center rounded-full text-slate-600 active:bg-slate-100" onclick={() => {
+          <button type="button" class="flex size-11 cursor-pointer items-center justify-center rounded-full text-slate-600 active:bg-slate-100 {offline ? 'opacity-40' : ''}" onclick={() => {
               filesOpen = false
-              uploader?.openUpload()
+              uploaderOnline()?.openUpload()
             }} aria-label="Subir archivos o fotos">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" /></svg>
           </button>
@@ -1310,6 +1496,7 @@
         </div>
       {/snippet}
       <div class="flex h-full flex-col px-2">
+        {#if sideTab === 'files'}
         <FileTree
           projectId={id}
           {files}
@@ -1318,9 +1505,22 @@
           peopleIn={(path) => people.filter((p) => p.paths.includes(path) && p.user_id !== session.user.id)}
           onopen={openFile}
           onremove={readOnly ? null : removeFile}
-          onreplace={readOnly ? null : (f) => ((filesOpen = false), uploader?.openReplace(f.path))}
-          ondropfiles={readOnly ? null : (list, folder) => uploader?.addFiles(list, { folder, autostart: true })}
+          onreplace={readOnly ? null : (f) => ((filesOpen = false), uploaderOnline()?.openReplace(f.path))}
+          ondropfiles={readOnly ? null : (list, folder) => uploaderOnline()?.addFiles(list, { folder, autostart: true })}
         />
+        {:else}
+        <Outline
+          projectId={id}
+          {files}
+          mainFile={project.main_file}
+          {currentPath}
+          {live}
+          version={liveVersion}
+          refresh={remoteKey}
+          {cursorLine}
+          onjump={gotoHeading}
+        />
+        {/if}
       </div>
     </Sheet>
 
@@ -1390,7 +1590,7 @@
       {/if}
       <label class="flex flex-col gap-1.5">
         <span class="label">Mensaje del commit</span>
-        <textarea class="input !h-20 py-2" bind:value={pushMessage} maxlength="2000" placeholder="Actualización desde nullpointer editor"></textarea>
+        <textarea class="input !h-20 py-2" bind:value={pushMessage} maxlength="2000" placeholder="Actualización desde nullpointer writer"></textarea>
       </label>
       {#if !project.has_token}
         <p class="text-xs text-amber-700">El proyecto no tiene cuenta de GitHub asignada: el push fallará. Asígnale una en los ajustes.</p>

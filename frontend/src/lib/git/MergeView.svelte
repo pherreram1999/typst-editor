@@ -14,7 +14,7 @@
   import { syntaxHighlighting } from '@codemirror/language'
   import { typstLanguage, typstHighlight } from '../editor/typst-lang.js'
   import { bibLanguage } from '../editor/bib-lang.js'
-  import { editorTheme } from '../editor/collab-client.js'
+  import { editorTheme, hasSelection } from '../editor/collab-client.js'
   import { diff3 } from './diff3.js'
 
   let { file, branch = '', onapply, oncancel } = $props()
@@ -131,6 +131,7 @@
           lang,
           syntaxHighlighting(typstHighlight),
           editorTheme,
+          hasSelection,
           mergeTheme,
           EditorState.readOnly.of(!editable),
           EditorView.editable.of(editable),

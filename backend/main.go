@@ -88,6 +88,7 @@ func keyGenerate(args []string) {
 }
 
 func serve() {
+	log.Printf("Iniciando nullpointer writer (pid %d, usuario %d:%d)", os.Getpid(), os.Getuid(), os.Getgid())
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatal(err)
@@ -180,10 +181,38 @@ func serve() {
 
 // openDB conecta con el motor de DB_DRIVER (en MariaDB crea la base si no
 // existe) y migra el esquema; sale con error si algo falla.
+// Las consultas de la migración no tienen plazo: si la red hacia la base se
+// queda colgada (sin error ni respuesta), el proceso esperaría para siempre
+// sin escribir nada, y plataformas como Bunny Magic Containers solo muestran
+// un despliegue que nunca termina. Se avisa cada 15 s y se aborta a los
+// dbStartTimeout.
+const dbStartTimeout = 2 * time.Minute
+
 func openDB(cfg *config.Config) (*sql.DB, database.Dialect) {
-	db, dialect, err := database.Open(database.Options{
+	opts := database.Options{
 		Driver: cfg.DBDriver, DSN: cfg.DSN, URL: cfg.DBURL, AuthToken: cfg.DBAuthToken,
-	})
+	}
+	target := database.Target(opts)
+	log.Printf("Conectando con la base de datos (%s): %s", cfg.DBDriver, target)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		start := time.Now()
+		tick := time.NewTicker(15 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				if time.Since(start) >= dbStartTimeout {
+					log.Fatalf("la base de datos (%s) no respondió en %s: revisa DB_URL/DB_HOST, el token y que la red del contenedor llegue a ella", target, dbStartTimeout)
+				}
+				log.Printf("sigue esperando a la base de datos (%s, %s)…", target, time.Since(start).Round(time.Second))
+			}
+		}
+	}()
+	db, dialect, err := database.Open(opts)
 	if err != nil {
 		log.Fatalf("conexión a la base de datos (%s): %v", cfg.DBDriver, err)
 	}

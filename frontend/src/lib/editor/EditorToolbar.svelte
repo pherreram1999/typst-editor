@@ -16,12 +16,15 @@
   // hacia arriba, a lo ancho de la barra.
   import { onDestroy } from 'svelte'
   import { MARGIN_OPTIONS } from './marginGuide.js'
+  import FontSizeControl from './FontSizeControl.svelte'
 
   // margin: columna de la guía de margen derecho (0: sin guía); se elige en
   // «Más» y se avisa con onaction('margin', columna).
   // spell: revisión ortográfica activada (null: no aplica a este archivo); se
   // cambia en «Más» con onaction('spell', activar).
-  let { file = '', active = {}, labels = () => [], disabled = false, compact = false, margin = 0, spell = null, onaction } = $props()
+  // lsp: asistente de Typst (Tinymist) activado (null: no aplica a este archivo);
+  // se cambia en «Más» con onaction('lsp', activar); con él, «Formatear documento».
+  let { file = '', active = {}, labels = () => [], disabled = false, compact = false, margin = 0, spell = null, lsp = null, onaction } = $props()
 
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
   const k = (s) => (isMac ? s.replace(/Ctrl\+/g, '⌘').replace(/Alt\+/g, '⌥').replace(/Mayús\+/g, '⇧') : s)
@@ -369,6 +372,40 @@
               >
             </button>
           {/if}
+          {#if lsp !== null}
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={lsp}
+              class="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-[13px] text-slate-800 hover:bg-slate-100"
+              title="Tinymist: autocompletado de funciones, etiquetas y citas, documentación al pasar el ratón, ayuda de parámetros, ir a la definición (F12 o Ctrl+clic) y formatear. Usa memoria extra en documentos grandes."
+              onclick={() => act('lsp', !lsp)}
+            >
+              <svg class="shrink-0 text-slate-600" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z" /><path d="M5 17l.8 1.7L7.5 19.5l-1.7.8L5 22l-.8-1.7L2.5 19.5l1.7-.8zM19 14l.6 1.4 1.4.6-1.4.6L19 18l-.6-1.4-1.4-.6 1.4-.6z" /></svg>
+              <span class="flex-1">Asistente de Typst</span>
+              <span class="h-4 w-7 rounded-full p-0.5 transition-colors {lsp ? 'bg-primary' : 'bg-slate-300'}" aria-hidden="true"
+                ><span class="block size-3 rounded-full bg-white transition-transform {lsp ? 'translate-x-3' : ''}"></span></span
+              >
+            </button>
+            {#if lsp}
+              <button
+                type="button"
+                role="menuitem"
+                disabled={disabled}
+                class="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-md px-2 text-left text-[13px] text-slate-800 hover:bg-slate-100 disabled:cursor-default disabled:opacity-40"
+                title="Ordena la sangría y los espacios del código con typstyle"
+                onclick={() => act('format')}
+              >
+                <svg class="shrink-0 text-slate-600" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M8 10h12M8 14h12M4 18h16" /></svg>
+                <span class="flex-1">Formatear documento</span><kbd class="font-mono text-[11px] text-slate-400">{k('Mayús+Alt+F')}</kbd>
+              </button>
+            {/if}
+          {/if}
+          <div class="flex items-center gap-1 px-2 py-1">
+            <svg class="mr-1 shrink-0 text-slate-600" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20 9.5 5h1L16 20M6.2 14h7.6M17 9h5M19.5 6.5v5" /></svg>
+            <span class="flex-1 text-[13px] whitespace-nowrap text-slate-800" title="Se guarda en tu cuenta y vale en todos tus equipos">Tamaño de letra</span>
+            <FontSizeControl />
+          </div>
           <div class="flex items-center gap-1 px-2 py-1" role="group" aria-label="Guía de margen derecho">
             <svg class="mr-1 shrink-0 text-slate-600" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h9M4 10h11M4 14h8M4 18h10" /><path d="M18 3v18" stroke-dasharray="2 2" /></svg>
             <span class="flex-1 text-[13px] whitespace-nowrap text-slate-800" title="Línea vertical que marca hasta qué columna no debería llegar el texto (como en los IDE de JetBrains)">Guía de margen</span>

@@ -1,6 +1,9 @@
 package collab
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +21,11 @@ const (
 	maxHistory = 2000            // actualizaciones guardadas para reanudar tras una reconexión
 	MaxDocSize = 5 * 1024 * 1024 // unidades UTF-16
 	saveDelay  = 800 * time.Millisecond
+	// Historial de un documento descargado que se conserva en memoria para que
+	// un cliente que estuvo sin conexión (o recargó la página con cambios
+	// pendientes) reanude sin perder ni duplicar nada.
+	retiredTTL = 24 * time.Hour
+	maxRetired = 1000
 )
 
 var (
@@ -69,7 +77,8 @@ type Doc struct {
 
 	mu      sync.Mutex
 	text    []uint16
-	base    int // versión de updates[0]
+	epoch   string // identifica esta secuencia de versiones (cambia si se pierde el historial)
+	base    int    // versión de updates[0]
 	updates []Update
 	peers   map[*Peer]struct{}
 	dirty   bool
@@ -84,13 +93,67 @@ func (d *Doc) version() int { return d.base + len(d.updates) }
 type Hub struct {
 	projectDir func(projectID int64) string
 
-	mu   sync.Mutex
-	docs map[string]*Doc
-	revs map[int64]int64 // revisión por proyecto: cambia con cualquier modificación
+	mu      sync.Mutex
+	docs    map[string]*Doc
+	revs    map[int64]int64 // revisión por proyecto: cambia con cualquier modificación
+	retired map[string]retiredDoc
+}
+
+// retiredDoc es el historial de un documento que se descargó al irse su último
+// peer. Si al volver a abrirlo el disco sigue teniendo el mismo texto, se
+// recupera con la misma época y versiones: un cliente que tenía cambios sin
+// confirmar (p. ej. el envío se aceptó pero la confirmación no le llegó) los
+// reconcilia con la reanudación normal de @codemirror/collab.
+type retiredDoc struct {
+	epoch   string
+	base    int
+	updates []Update
+	sum     [32]byte
+	at      time.Time
 }
 
 func NewHub(projectDir func(int64) string) *Hub {
-	return &Hub{projectDir: projectDir, docs: map[string]*Doc{}, revs: map[int64]int64{}}
+	return &Hub{projectDir: projectDir, docs: map[string]*Doc{}, revs: map[int64]int64{}, retired: map[string]retiredDoc{}}
+}
+
+func newEpoch() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func textSum(t []uint16) [32]byte {
+	b := make([]byte, 2*len(t))
+	for i, c := range t {
+		b[2*i], b[2*i+1] = byte(c), byte(c>>8)
+	}
+	return sha256.Sum256(b)
+}
+
+// retireLocked guarda el historial de un documento que se descarga (con h.mu
+// y d.mu tomados) y purga los antiguos.
+func (h *Hub) retireLocked(d *Doc) {
+	k := key(d.projectID, d.path)
+	if d.dirty || d.deleted {
+		delete(h.retired, k)
+		return
+	}
+	now := time.Now()
+	h.retired[k] = retiredDoc{epoch: d.epoch, base: d.base, updates: d.updates, sum: textSum(d.text), at: now}
+	if len(h.retired) > maxRetired/2 {
+		var oldest string
+		var oldestAt time.Time
+		for k2, r := range h.retired {
+			if now.Sub(r.at) > retiredTTL {
+				delete(h.retired, k2)
+			} else if oldest == "" || r.at.Before(oldestAt) {
+				oldest, oldestAt = k2, r.at
+			}
+		}
+		if len(h.retired) > maxRetired {
+			delete(h.retired, oldest)
+		}
+	}
 }
 
 func key(projectID int64, path string) string { return fmt.Sprintf("%d:%s", projectID, path) }
@@ -136,20 +199,28 @@ func LoadText(abs string) ([]uint16, error) {
 	return t, nil
 }
 
-// Join conecta un peer a un documento. Si since >= 0 y está dentro del
-// historial, el peer reanuda desde esa versión (conserva sus cambios locales
-// pendientes); si no, recibe el documento completo.
-func (h *Hub) Join(projectID int64, path, abs string, p *Peer, since int) error {
+// Join conecta un peer a un documento. Si epoch es la del documento y since
+// está dentro del historial, el peer reanuda desde esa versión (conserva sus
+// cambios locales pendientes); si no, recibe el documento completo (init) y
+// el cliente fusiona por su cuenta lo que tuviera sin enviar.
+func (h *Hub) Join(projectID int64, path, abs string, p *Peer, since int, epoch string) error {
 	h.mu.Lock()
-	d := h.docs[key(projectID, path)]
+	k := key(projectID, path)
+	d := h.docs[k]
 	if d == nil {
 		text, err := LoadText(abs)
 		if err != nil {
 			h.mu.Unlock()
 			return err
 		}
-		d = &Doc{hub: h, projectID: projectID, path: path, abs: abs, text: text, peers: map[*Peer]struct{}{}}
-		h.docs[key(projectID, path)] = d
+		d = &Doc{hub: h, projectID: projectID, path: path, abs: abs, text: text, epoch: newEpoch(), peers: map[*Peer]struct{}{}}
+		if r, ok := h.retired[k]; ok {
+			delete(h.retired, k)
+			if time.Since(r.at) < retiredTTL && r.sum == textSum(text) {
+				d.epoch, d.base, d.updates = r.epoch, r.base, r.updates
+			}
+		}
+		h.docs[k] = d
 	}
 	d.mu.Lock()
 	h.mu.Unlock()
@@ -157,13 +228,13 @@ func (h *Hub) Join(projectID int64, path, abs string, p *Peer, since int) error 
 
 	p.doc = d
 	d.peers[p] = struct{}{}
-	if since >= d.base && since <= d.version() && since >= 0 {
-		p.send(mustJSON(map[string]any{"type": "resume", "version": since}))
+	if epoch == d.epoch && since >= d.base && since <= d.version() && since >= 0 {
+		p.send(mustJSON(map[string]any{"type": "resume", "version": since, "epoch": d.epoch}))
 		if since < d.version() {
 			p.send(mustJSON(map[string]any{"type": "updates", "version": since, "updates": d.updates[since-d.base:]}))
 		}
 	} else {
-		p.send(mustJSON(map[string]any{"type": "init", "version": d.version(), "doc": decode(d.text)}))
+		p.send(mustJSON(map[string]any{"type": "init", "version": d.version(), "epoch": d.epoch, "doc": decode(d.text)}))
 	}
 	go h.sendPresence(projectID)
 	return nil
@@ -184,6 +255,7 @@ func (h *Hub) Leave(p *Peer) {
 		d.closed = true
 		// Guardar antes de soltar el lock del hub: un Join posterior leerá el disco.
 		d.saveLocked()
+		h.retireLocked(d)
 	}
 	d.mu.Unlock()
 	h.mu.Unlock()
@@ -508,6 +580,7 @@ func (h *Hub) SaveAndClose(projectID int64, path, reason string) {
 	h.mu.Lock()
 	d := h.docs[key(projectID, path)]
 	delete(h.docs, key(projectID, path))
+	delete(h.retired, key(projectID, path))
 	if d == nil {
 		h.mu.Unlock()
 		return
@@ -534,6 +607,7 @@ func (h *Hub) CloseDoc(projectID int64, path, reason string) {
 	h.mu.Lock()
 	d := h.docs[key(projectID, path)]
 	delete(h.docs, key(projectID, path))
+	delete(h.retired, key(projectID, path))
 	h.mu.Unlock()
 	if d == nil {
 		return

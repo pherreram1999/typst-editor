@@ -174,6 +174,12 @@ var libsqlSchema = []string{`CREATE TABLE IF NOT EXISTS users (
 )`,
 	`CREATE INDEX IF NOT EXISTS idx_email_invites_project ON project_email_invites (project_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_email_invites_email ON project_email_invites (email)`,
+	// Preferencias de cada usuario (objeto JSON; httpapi/preferences.go).
+	`CREATE TABLE IF NOT EXISTS user_preferences (
+  user_id    INTEGER   NOT NULL PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  data       TEXT      NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`,
 	// updated_at: solo si la sentencia no lo fijó ella misma.
 	updatedTrigger("users"),
 	updatedTrigger("github_accounts"),

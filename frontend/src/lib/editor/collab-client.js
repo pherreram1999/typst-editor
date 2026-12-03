@@ -11,12 +11,19 @@
 //  - Si un envío se rechaza, el cliente ya habrá recibido antes los cambios que
 //    le faltaban (el servidor los manda por la misma conexión, en orden), hace
 //    rebase y reintenta.
-import { EditorState, ChangeSet, Prec, Compartment } from '@codemirror/state'
+//
+// Sin conexión: se sigue editando. El texto confirmado, la posición en la
+// secuencia del servidor (época + versión) y los cambios pendientes se guardan
+// en IndexedDB (lib/offline/drafts.js), así sobreviven a recargar la página
+// sin red. Al reconectar se reanuda desde esa versión; si el servidor ya no
+// puede (se reinició, el archivo cambió en disco…), envía el documento y los
+// cambios pendientes se fusionan con él (lib/offline/merge.js).
+import { EditorState, ChangeSet, Prec, Compartment, Transaction } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { basicSetup } from 'codemirror'
 import { indentWithTab } from '@codemirror/commands'
 import { syntaxHighlighting } from '@codemirror/language'
-import { collab, receiveUpdates, sendableUpdates, getSyncedVersion } from '@codemirror/collab'
+import { collab, receiveUpdates, sendableUpdates, getSyncedVersion, getClientID } from '@codemirror/collab'
 import { typstLanguage, typstHighlight } from './typst-lang.js'
 import { bibLanguage } from './bib-lang.js'
 import { remoteCursors, setRemoteCursor, removeRemoteCursor } from './cursors.js'
@@ -27,18 +34,27 @@ import { tableHover, tableHoverTheme } from './tableHover.js'
 import { marginGuide, savedMargin } from './marginGuide.js'
 import { spellcheck, spellable } from './spellcheck.js'
 import { spellEnabled } from '../spell/speller.js'
+import { clipboardFile } from '../clipboardName.js'
+import { getDraft, putDraft } from '../offline/drafts.js'
+import { rebaseLocal, diffChanges } from '../offline/merge.js'
 
 export const editorTheme = EditorView.theme({
   // Colores de app.css: cambian con el tema.
-  '&': { height: '100%', fontSize: '14px', backgroundColor: 'var(--color-surface)', color: 'var(--color-slate-900)' },
+  '&': { height: '100%', fontSize: 'var(--editor-font-size, 14px)', backgroundColor: 'var(--color-surface)', color: 'var(--color-slate-900)' },
   '.cm-scroller': { fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace", lineHeight: '1.6' },
   '.cm-content': { paddingTop: '12px', paddingBottom: '40vh' },
   '.cm-gutters': { backgroundColor: 'var(--color-slate-50)', borderRight: '1px solid var(--color-slate-200)', color: 'var(--color-slate-400)' },
   '.cm-activeLineGutter': { backgroundColor: 'var(--color-primary-tint)', color: 'var(--color-primary)' },
   '.cm-activeLine': { backgroundColor: 'var(--editor-active-line)' },
+  // La capa de selección de CodeMirror va detrás de las líneas: el fondo de la
+  // línea activa la tapaba (al seleccionar dentro de una línea no se veía nada).
+  // Con texto seleccionado no se resalta la línea activa.
+  '&.cm-has-selection .cm-activeLine': { backgroundColor: 'transparent' },
   '&.cm-focused': { outline: 'none' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--color-slate-900)' },
-  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--editor-selection) !important' },
+  // Selección: azul con el foco; gris si el foco está en otro panel (sigue visible).
+  '.cm-selectionBackground': { backgroundColor: 'var(--color-slate-200) !important' },
+  '&.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--editor-selection) !important' },
   '.cm-selectionMatch': { backgroundColor: 'var(--color-amber-100)' },
   '&.cm-focused .cm-matchingBracket': { backgroundColor: 'var(--color-emerald-100)', outline: 'none' },
   '.cm-tooltip, .cm-panels': { backgroundColor: 'var(--color-surface)', color: 'var(--color-slate-900)', borderColor: 'var(--color-slate-200)' },
@@ -48,25 +64,22 @@ export const editorTheme = EditorView.theme({
   '.cm-foldPlaceholder': { backgroundColor: 'var(--color-slate-100)', borderColor: 'var(--color-slate-300)', color: 'var(--color-slate-600)' },
 })
 
+// Clase cm-has-selection mientras haya texto seleccionado (ver editorTheme).
+export const hasSelection = EditorView.editorAttributes.compute(['selection'], (state) =>
+  state.selection.ranges.some((r) => !r.empty) ? { class: 'cm-has-selection' } : {},
+)
+
 // Latido: cada HEARTBEAT_EVERY se envía un ping; si en HEARTBEAT_TIMEOUT no
 // llega ningún mensaje, la conexión se da por muerta y se reconecta.
 const HEARTBEAT_EVERY = 20000
 const HEARTBEAT_TIMEOUT = 8000
+// Copia local (IndexedDB): se guarda poco después de cada cambio.
+const DRAFT_DELAY = 400
+const noHistory = Transaction.addToHistory.of(false)
+
 // Reintentos: 250 ms, 500 ms, 1 s, 2 s y luego cada ~3 s (con algo de azar
 // para que los clientes no lleguen todos a la vez tras reiniciar el servidor).
 const backoff = (n) => Math.min(3000, 250 * 2 ** n) * (0.8 + Math.random() * 0.4)
-
-// Los navegadores llaman «image.png» a toda imagen pegada: se le da un nombre único con la
-// fecha para no sobrescribir otra captura (ni chocar con la detección de duplicados de Uppy).
-let pasteSeq = 0
-function pastedName(f) {
-  if (f.name && !/^image\.\w+$/i.test(f.name)) return f
-  const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace(/\+.*/, '')
-  const d = new Date()
-  const p = (n) => String(n).padStart(2, '0')
-  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-  return new File([f], `captura-${stamp}-${++pasteSeq}.${ext}`, { type: f.type, lastModified: Date.now() })
-}
 
 export class CollabSession {
   /**
@@ -78,12 +91,15 @@ export class CollabSession {
    * @param {(msg: object) => void} [o.onMessage] presencia, revisiones…
    * @param {() => void} [o.onSynced] cambios confirmados o recibidos
    * @param {(msg: string) => void} [o.onWarning]
+   * @param {(msg: string) => void} [o.onInfo] avisos informativos (p. ej. cambios sin conexión fusionados)
+   * @param {number|null} [o.draftUser] usuario dueño de la copia local; null: sin copia (invitados)
    * @param {(pos: {line: number, column: number}) => void} [o.onCursorClick] clic que deja el cursor (sin selección)
    * @param {(state: EditorState) => void} [o.onState] estado tras cada cambio o movimiento del cursor (barra de herramientas)
    * @param {boolean} [o.readOnly] solo lectura: no se aceptan cambios del usuario ni se envían al servidor
    * @param {() => void} [o.onImage] atajo «insertar imagen»
    * @param {() => void} [o.onCite] atajo «insertar cita»
    * @param {(ctx: import('@codemirror/autocomplete').CompletionContext) => any} [o.completeCite] autocompletado tras «@» (solo .typ)
+   * @param {{extension: (path: string) => any}|null} [o.lsp] asistente de Typst (lib/lsp/tinymist.js); con él no se usa completeCite
    * @param {object} [o.imageHandlers] tarjeta sobre image("…"): { resolve, onEdit } (ver imageHover.js)
    * @param {object} [o.tableHandlers] tarjeta sobre #table(…): { onEdit({ from, to }) } (ver tableHover.js)
    * @param {() => void} [o.onDocChange] el texto cambió (edición local o remota, o documento recibido); ver text y loaded
@@ -105,7 +121,21 @@ export class CollabSession {
     this.marginConf = new Compartment()
     this.spellOn = spellEnabled() // revisión ortográfica (por navegador)
     this.spellConf = new Compartment()
+    this.lspConf = new Compartment() // Tinymist o, sin él, el autocompletado propio de citas
+    // El tamaño de letra cambia por CSS (--editor-font-size, preferences.svelte.js):
+    // CodeMirror tiene que volver a medir las líneas.
+    this.remeasure = () => this.view?.requestMeasure()
+    window.addEventListener('editorfontsize', this.remeasure)
     this.lastMsg = 0
+    this.confirmed = null // Text: documento confirmado por el servidor (versión sincronizada)
+    this.epoch = null // época de la secuencia del servidor (para reanudar)
+    this.clientID = undefined // se conserva entre recargas a través de la copia local
+    this.draftTimer = null
+    this.flushDraft = () => {
+      if (document.visibilityState === 'hidden' && this.draftTimer) this.saveDraft()
+    }
+    document.addEventListener('visibilitychange', this.flushDraft)
+    window.addEventListener('pagehide', this.flushDraft)
     // Al volver a la pestaña, recuperar la red o el foco: reconectar ya en vez
     // de esperar al temporizador (Chrome lo retrasa en pestañas ocultas) y
     // comprobar que una conexión «abierta» sigue viva (suspensión, cambio de red).
@@ -118,7 +148,70 @@ export class CollabSession {
     window.addEventListener('focus', this.wake)
     document.addEventListener('visibilitychange', this.wake)
     this.heartbeat = setInterval(() => this.probe(HEARTBEAT_TIMEOUT), HEARTBEAT_EVERY)
+    this.start()
+  }
+
+  get persist() {
+    return this.draftUser != null && !this.readOnly
+  }
+
+  // Arranca desde la copia local (si la hay) y luego conecta: sin red, el
+  // archivo se puede leer y editar igual.
+  async start() {
+    if (this.persist) {
+      const d = await getDraft(this.draftUser, this.projectId, this.path)
+      if (this.destroyed) return
+      if (d && !this.view) this.restore(d)
+    }
     this.connect()
+  }
+
+  restore(d) {
+    this.epoch = d.epoch ?? null
+    this.clientID = d.clientID || undefined
+    let state
+    try {
+      state = EditorState.create({ doc: d.confirmed, extensions: this.extensions(d.epoch ? d.version : 0) })
+      this.confirmed = state.doc
+      this.clientID = getClientID(state)
+      this.view = new EditorView({ state, parent: this.parent })
+      // Cada cambio pendiente vuelve a ser una actualización sin confirmar,
+      // en el mismo orden (el servidor reconoce las que ya aceptó por clientID).
+      for (const c of d.pending ?? []) this.view.dispatch({ changes: ChangeSet.fromJSON(c), annotations: noHistory })
+    } catch {
+      // Copia dañada: se descarta y se espera al servidor.
+      this.view?.destroy()
+      this.view = null
+      this.confirmed = null
+      this.epoch = null
+      return
+    }
+    this.restored = true
+    this.onDocChange?.()
+    this.notifyState()
+  }
+
+  scheduleDraft() {
+    if (!this.persist) return
+    clearTimeout(this.draftTimer)
+    this.draftTimer = setTimeout(() => this.saveDraft(), DRAFT_DELAY)
+  }
+
+  saveDraft() {
+    clearTimeout(this.draftTimer)
+    this.draftTimer = null
+    if (!this.persist || !this.view || !this.confirmed) return
+    const st = this.view.state
+    putDraft({
+      user: this.draftUser,
+      project: this.projectId,
+      path: this.path,
+      confirmed: this.confirmed.toString(),
+      epoch: this.epoch,
+      version: getSyncedVersion(st),
+      clientID: getClientID(st),
+      pending: sendableUpdates(st).map((u) => u.changes.toJSON()),
+    })
   }
 
   extensions(version) {
@@ -135,14 +228,15 @@ export class CollabSession {
       this.tableHandlers && !this.isBib ? [tableHover(this.tableHandlers), EditorView.theme(tableHoverTheme)] : [],
       this.isBib ? bibLanguage : typstLanguage,
       // Fuente de autocompletado adicional (la de basicSetup consulta languageData).
-      !this.isBib && this.completeCite ? EditorState.languageData.of(() => [{ autocomplete: this.completeCite }]) : [],
+      this.lspConf.of(this.lspExtension()),
       syntaxHighlighting(typstHighlight),
       EditorView.lineWrapping,
       editorTheme,
+      hasSelection,
       this.marginConf.of(marginGuide(this.marginCol)),
       this.spellConf.of(this.spellExtension()),
       remoteCursors,
-      collab({ startVersion: version }),
+      collab({ startVersion: version, clientID: this.clientID }),
       EditorView.domEventHandlers({
         dragover: (e) => {
           if (this.onFilesDrop && [...(e.dataTransfer?.types ?? [])].includes('Files')) {
@@ -168,7 +262,8 @@ export class CollabSession {
           const images = [...(cd?.files ?? [])].filter((f) => f.type.startsWith('image/'))
           if (!images.length || cd.getData('text/plain').trim()) return false
           e.preventDefault()
-          this.onFilesDrop(images.map(pastedName), this.track(view.state.selection.main.head))
+          // Siempre con nombre único (sello Unix): el navegador las llama todas igual.
+          this.onFilesDrop(images.map(clipboardFile), this.track(view.state.selection.main.head))
           return true
         },
         mouseup: (e, view) => {
@@ -185,6 +280,7 @@ export class CollabSession {
       EditorView.updateListener.of((u) => {
         if (u.docChanged) for (const t of this.tracked) t.pos = u.changes.mapPos(t.pos)
         if (u.docChanged) this.push()
+        if (u.docChanged) this.scheduleDraft()
         if (u.docChanged) this.onDocChange?.()
         if (u.docChanged || u.selectionSet) this.scheduleCursor()
         if (u.docChanged || u.selectionSet) this.notifyState()
@@ -195,8 +291,8 @@ export class CollabSession {
   connect() {
     if (this.destroyed) return
     this.onStatus?.('connecting')
-    const since = this.view && !this.forceInit ? getSyncedVersion(this.view.state) : null
-    const ws = new WebSocket(wsURL(this.projectId, this.path, since))
+    const resume = this.view && this.epoch && !this.forceInit
+    const ws = new WebSocket(wsURL(this.projectId, this.path, resume ? getSyncedVersion(this.view.state) : null, resume ? this.epoch : null))
     this.ws = ws
     this.inflight = false
     ws.onopen = () => {
@@ -259,16 +355,46 @@ export class CollabSession {
   handle(msg) {
     switch (msg.type) {
       case 'init': {
+        const old = this.view?.state
+        // Cambios locales sin confirmar: se fusionan con el documento del servidor.
+        let local = null
+        const pend = old && !this.readOnly ? sendableUpdates(old) : []
+        if (pend.length) {
+          if (this.forceInit || !this.confirmed) {
+            this.onWarning?.('El servidor rechazó un cambio: se recargó el documento y algunos cambios locales no se pudieron enviar.')
+          } else {
+            try {
+              const mine = pend.reduce((acc, u) => acc.compose(u.changes), ChangeSet.empty(this.confirmed.length))
+              local = rebaseLocal(this.confirmed.toString(), mine, msg.doc)
+            } catch {
+              this.onWarning?.('No se pudieron fusionar los cambios hechos sin conexión con la versión del servidor.')
+            }
+          }
+        }
         const state = EditorState.create({ doc: msg.doc, extensions: this.extensions(msg.version) })
+        this.confirmed = state.doc
+        this.epoch = msg.epoch ?? null
+        this.clientID = getClientID(state)
         if (!this.view) {
           this.view = new EditorView({ state, parent: this.parent })
         } else {
-          if (sendableUpdates(this.view.state).length) {
-            this.onWarning?.('Se perdió la conexión demasiado tiempo: se recargó el documento y algunos cambios locales no se pudieron enviar.')
-          }
+          const scroll = this.view.scrollDOM.scrollTop
+          const oldText = old.doc.toString()
           this.view.setState(state)
+          if (local && !local.empty) this.view.dispatch({ changes: local, annotations: noHistory })
+          // Conservar el cursor (mapeado al texto nuevo) y el desplazamiento.
+          const now = this.view.state.doc.toString()
+          try {
+            const sel = now === oldText ? old.selection : old.selection.map(diffChanges(oldText, now))
+            this.view.dispatch({ selection: sel })
+          } catch {
+            /* selección fuera de rango: se queda al inicio */
+          }
+          this.view.scrollDOM.scrollTop = scroll
+          if (local && !local.empty) this.onInfo?.('Tus cambios sin conexión se fusionaron con la versión del servidor.')
         }
         this.forceInit = false
+        this.scheduleDraft()
         this.onStatus?.('online')
         this.onSynced?.()
         this.onDocChange?.()
@@ -277,6 +403,7 @@ export class CollabSession {
         break
       }
       case 'resume':
+        if (msg.epoch) this.epoch = msg.epoch
         this.onStatus?.('online')
         this.push()
         break
@@ -291,12 +418,11 @@ export class CollabSession {
         }
         updates = updates.slice(v - msg.version)
         if (!updates.length) return
-        this.view.dispatch(
-          receiveUpdates(
-            this.view.state,
-            updates.map((u) => ({ changes: ChangeSet.fromJSON(u.changes), clientID: u.clientID })),
-          ),
-        )
+        const sets = updates.map((u) => ({ changes: ChangeSet.fromJSON(u.changes), clientID: u.clientID }))
+        // Las actualizaciones del servidor se aplican en orden sobre el documento confirmado.
+        for (const u of sets) this.confirmed = u.changes.apply(this.confirmed)
+        this.view.dispatch(receiveUpdates(this.view.state, sets))
+        this.scheduleDraft()
         this.onSynced?.()
         break
       }
@@ -443,6 +569,18 @@ export class CollabSession {
   }
 
   // Revisión ortográfica: en .typ/.txt/.md, si está activada y se puede editar.
+  // Asistente de Typst en los .typ editables; si no está, el autocompletado propio tras «@».
+  lspExtension() {
+    if (this.isBib || !/\.typ$/i.test(this.path)) return []
+    if (this.lsp && !this.readOnly) return this.lsp.extension(this.path)
+    return this.completeCite ? EditorState.languageData.of(() => [{ autocomplete: this.completeCite }]) : []
+  }
+
+  setLsp(lsp) {
+    this.lsp = lsp
+    this.view?.dispatch({ effects: this.lspConf.reconfigure(this.lspExtension()) })
+  }
+
   spellExtension() {
     return this.spellOn && !this.readOnly && spellable(this.path) ? spellcheck() : []
   }
@@ -474,12 +612,16 @@ export class CollabSession {
   }
 
   destroy() {
+    if (this.draftTimer) this.saveDraft()
+    document.removeEventListener('visibilitychange', this.flushDraft)
+    window.removeEventListener('pagehide', this.flushDraft)
     this.destroyed = true
     clearTimeout(this.reconnectTimer)
     clearTimeout(this.cursorTimer)
     clearTimeout(this.probeTimer)
     clearInterval(this.heartbeat)
     window.removeEventListener('online', this.wake)
+    window.removeEventListener('editorfontsize', this.remeasure)
     window.removeEventListener('focus', this.wake)
     document.removeEventListener('visibilitychange', this.wake)
     this.ws?.close()

@@ -111,6 +111,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/account/{token}/email", s.accountEmail)
 	mux.Handle("PUT /api/auth/me/email", s.requireAuth(http.HandlerFunc(s.changeEmail)))
 	mux.Handle("POST /api/auth/password", s.requireAuth(http.HandlerFunc(s.changePassword)))
+	// Preferencias de la cuenta (preferences.go): tamaño de letra del editor…
+	mux.Handle("GET /api/auth/me/preferences", s.requireAuth(http.HandlerFunc(s.getPreferences)))
+	mux.Handle("PUT /api/auth/me/preferences", s.requireAuth(http.HandlerFunc(s.updatePreferences)))
 	mux.Handle("POST /api/users/{id}/access-link", s.requireAdmin(http.HandlerFunc(s.userAccessLink)))
 	// Invitaciones a un proyecto enviadas por correo (emailinvites.go).
 	mux.HandleFunc("GET /api/join/{token}", s.joinInfo)

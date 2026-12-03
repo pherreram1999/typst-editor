@@ -120,11 +120,11 @@
   }
 
   const claudeCmd = $derived(
-    `claude mcp add --transport http nullpointer-editor ${mcpUrl} --header "Authorization: Bearer ${created ?? '<token>'}"`,
+    `claude mcp add --transport http nullpointer-writer ${mcpUrl} --header "Authorization: Bearer ${created ?? '<token>'}"`,
   )
   const jsonConfig = $derived(
     JSON.stringify(
-      { mcpServers: { 'nullpointer-editor': { type: 'http', url: mcpUrl, headers: { Authorization: `Bearer ${created ?? '<token>'}` } } } },
+      { mcpServers: { 'nullpointer-writer': { type: 'http', url: mcpUrl, headers: { Authorization: `Bearer ${created ?? '<token>'}` } } } },
       null,
       2,
     ),

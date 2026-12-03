@@ -18,6 +18,7 @@
   import FolderPicker from '../FolderPicker.svelte'
   import { session } from '../session.svelte.js'
   import { theme } from '../theme.svelte.js'
+  import { clipboardName } from '../clipboardName.js'
 
   let { projectId, files = [], editingFile = null, onuploaded, ontoast, oninsert, onrelease } = $props()
 
@@ -57,7 +58,34 @@
   )
   const replacingImage = $derived(mode.kind === 'replace' && IMAGE.test(mode.path))
 
-  const uppy = new Uppy({ locale: es_MX, restrictions: { maxFileSize: MAX } })
+  // Imágenes pegadas dentro del diálogo (Uppy escucha «paste» en el documento):
+  // un listener en fase de captura marca el pegado y onBeforeFileAdded les da
+  // un nombre único con sello Unix (el navegador las llama todas «image.png»
+  // y la subida sobrescribiría la anterior).
+  let pasting = false
+  const markPaste = (e) => {
+    if (!e.clipboardData?.files?.length) return
+    pasting = true
+    setTimeout(() => (pasting = false))
+  }
+  window.addEventListener('paste', markPaste, true)
+  onDestroy(() => window.removeEventListener('paste', markPaste, true))
+
+  // Sin conexión no se sube nada (aunque el diálogo ya estuviera abierto al caerse la red).
+  const uppy = new Uppy({
+    locale: es_MX,
+    restrictions: { maxFileSize: MAX },
+    onBeforeFileAdded: (file, files) => {
+      if (!pasting || !file.type?.startsWith('image/')) return !Object.hasOwn(files, file.id) // comportamiento normal
+      const name = clipboardName(file.name, file.type)
+      return { ...file, id: `${file.id}-${name}`, name, meta: { ...file.meta, name } }
+    },
+    onBeforeUpload: () => {
+      if (navigator.onLine) return true
+      ontoast?.('Sin conexión: no se pueden subir imágenes ni archivos hasta que vuelva la red', 'error')
+      return false
+    },
+  })
     .use(XHRUpload, {
       endpoint: '', // se fija abajo, reactivo a projectId
       fieldName: 'file',

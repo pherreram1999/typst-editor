@@ -58,6 +58,15 @@ func staticHandler(dir string) http.Handler {
 				return
 			}
 		}
+		switch name {
+		case "sw.js", "manifest.webmanifest":
+			// El service worker y el manifiesto de la app instalable deben
+			// revisarse siempre: cambian con cada compilación.
+			w.Header().Set("Cache-Control", "no-cache")
+			if ct := contentTypes[path.Ext(name)]; ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+		}
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/" + name
 		r2.URL.RawPath = ""
@@ -75,12 +84,13 @@ func hiddenPath(name string) bool {
 }
 
 var contentTypes = map[string]string{
-	".js":   "text/javascript; charset=utf-8",
-	".css":  "text/css; charset=utf-8",
-	".wasm": "application/wasm",
-	".svg":  "image/svg+xml",
-	".json": "application/json",
-	".txt":  "text/plain; charset=utf-8", // diccionario ortográfico (~2 MB → ~270 KB)
+	".js":          "text/javascript; charset=utf-8",
+	".css":         "text/css; charset=utf-8",
+	".wasm":        "application/wasm",
+	".svg":         "image/svg+xml",
+	".json":        "application/json",
+	".webmanifest": "application/manifest+json",
+	".txt":         "text/plain; charset=utf-8", // diccionario ortográfico (~2 MB → ~270 KB)
 }
 
 // gzipCache guarda los assets comprimidos (nombre -> []byte, nil si no se

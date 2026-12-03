@@ -1,6 +1,11 @@
 // Estado global de sesión (Svelte 5 runes). El token se guarda en localStorage
 // y se valida contra /api/auth/me al cargar la aplicación.
+import { clearOfflineCache } from './offline/pwa.svelte.js'
+import { clearSyncedDrafts } from './offline/drafts.js'
+
 const TOKEN_KEY = 'typsteditor.token'
+// Última cuenta validada: permite abrir la app sin conexión.
+const USER_KEY = 'typsteditor.user'
 
 function readToken() {
   try {
@@ -29,6 +34,22 @@ export function setSession(token, user) {
   try {
     localStorage.setItem(TOKEN_KEY, token)
   } catch {}
+  rememberUser(user)
+}
+
+// Guarda la cuenta validada para entrar sin conexión con el token guardado.
+export function rememberUser(user) {
+  try {
+    localStorage.setItem(USER_KEY, JSON.stringify(user))
+  } catch {}
+}
+
+export function rememberedUser() {
+  try {
+    return JSON.parse(localStorage.getItem(USER_KEY) ?? 'null')
+  } catch {
+    return null
+  }
 }
 
 export function clearSession() {
@@ -37,7 +58,12 @@ export function clearSession() {
   session.account = null
   try {
     localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(USER_KEY)
   } catch {}
+  // Datos de la cuenta guardados para trabajar sin conexión (los borradores
+  // con cambios sin enviar se conservan hasta volver a entrar).
+  clearOfflineCache()
+  clearSyncedDrafts()
 }
 
 // Token guardado de la cuenta propia (independiente de una sesión de invitado).
@@ -49,6 +75,7 @@ export function forgetAccount() {
   session.account = null
   try {
     localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(USER_KEY)
   } catch {}
 }
 

@@ -213,11 +213,3 @@ html[data-theme="solarized"] {
   }
 }
 
-/* Pantallas táctiles: iOS amplía la página al enfocar un campo con letra de
-   menos de 16 px (también el editor, que es contenteditable). */
-@media (pointer: coarse) {
-  .cm-editor .cm-content,
-  .cm-editor .cm-gutters {
-    font-size: 16px;
-  }
-}

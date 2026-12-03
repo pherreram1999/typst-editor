@@ -123,10 +123,11 @@ function importProject(name, { zip, files }, onProgress) {
 }
 
 // URL del WebSocket de edición de un archivo (el token va en la query).
-export function wsURL(projectId, path, since) {
+export function wsURL(projectId, path, since, epoch) {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   let url = `${proto}//${location.host}/api/projects/${projectId}/ws?path=${q(path)}&token=${q(session.token ?? '')}`
   if (since != null) url += `&since=${since}`
+  if (epoch) url += `&epoch=${q(epoch)}`
   return url
 }
 
@@ -139,6 +140,9 @@ export const api = {
   me: () => request('GET', '/auth/me'),
   // Añadir o cambiar el correo propio: se guarda al confirmarlo con el enlace recibido.
   changeEmail: (email) => request('PUT', '/auth/me/email', { email }),
+  // Preferencias de la cuenta (lib/preferences.svelte.js); el PUT manda solo lo que cambia.
+  preferences: () => request('GET', '/auth/me/preferences'),
+  updatePreferences: (p) => request('PUT', '/auth/me/preferences', p),
   changePassword: (current, next) => request('POST', '/auth/password', { current_password: current, new_password: next }),
   listUsers: () => request('GET', '/users'),
   // Reenvía el enlace de alta (cuenta pendiente) o de restablecer la contraseña.

@@ -62,3 +62,28 @@ export function sheetIn() {
 export function sheetOut() {
   return { duration: d(160), css: (t, u) => `transform: translateY(${u * 100}%)` }
 }
+
+// Menú de navegación del celular: entra desde la izquierda con una curva que
+// frena al final y sale más rápido, sin rebote. Con movimiento reducido, solo
+// un fundido corto.
+const settle = (t) => 1 - Math.pow(1 - t, 4)
+
+export function navIn() {
+  if (reduced) return { duration: 150, css: (t) => `opacity:${t}` }
+  return { duration: 380, easing: settle, css: (t, u) => `transform: translateX(${-u * 104}%)` }
+}
+
+export function navOut() {
+  if (reduced) return { duration: 120, css: (t) => `opacity:${t}` }
+  return { duration: 240, easing: (t) => t * t * t, css: (t, u) => `transform: translateX(${-u * 104}%)` }
+}
+
+// Elementos del menú: aparecen escalonados al abrir (40 ms entre cada uno).
+export function navItem(node, { i = 0 } = {}) {
+  return {
+    delay: d(90 + i * 40),
+    duration: d(300),
+    easing: settle,
+    css: (t, u) => `opacity:${t}; transform: translateX(${-u * 14}px)`,
+  }
+}

@@ -27,7 +27,7 @@
       (r) => {
         info = r
         name = r.name
-        document.title = r.purpose === 'email' ? 'Confirmar correo · nullpointer editor' : 'Contraseña · nullpointer editor'
+        document.title = r.purpose === 'email' ? 'Confirmar correo · nullpointer writer' : 'Contraseña · nullpointer writer'
       },
       (e) => (loadError = e.message),
     )

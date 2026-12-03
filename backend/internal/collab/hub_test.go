@@ -58,7 +58,7 @@ func TestEditTextOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := NewPeer("p1", 7, "Ana", "#000")
-	if err := h.Join(1, "main.typ", abs, p, -1); err != nil {
+	if err := h.Join(1, "main.typ", abs, p, -1, ""); err != nil {
 		t.Fatal(err)
 	}
 	<-p.Send // init
@@ -91,5 +91,75 @@ func TestEditTextOpen(t *testing.T) {
 	h.Leave(p)
 	if b, _ := os.ReadFile(abs); string(b) != "abcd" {
 		t.Fatalf("disco = %q", b)
+	}
+}
+
+// Un documento descargado y vuelto a abrir conserva su época y su historial
+// (si el disco no cambió), así un cliente que estuvo desconectado reanuda.
+func TestRetiredResume(t *testing.T) {
+	dir := t.TempDir()
+	abs := filepath.Join(dir, "main.typ")
+	if err := os.WriteFile(abs, []byte("hola"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub(func(int64) string { return dir })
+	read := func(p *Peer) map[string]any {
+		var m map[string]any
+		if err := json.Unmarshal(<-p.Send, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	p := NewPeer("a", 1, "A", "#000")
+	if err := h.Join(1, "main.typ", abs, p, -1, ""); err != nil {
+		t.Fatal(err)
+	}
+	init := read(p)
+	epoch, _ := init["epoch"].(string)
+	if init["type"] != "init" || epoch == "" {
+		t.Fatalf("init inesperado: %v", init)
+	}
+	if err := h.Push(p, 0, []Update{{ClientID: "c", Changes: json.RawMessage(`[4,[0," mundo"]]`)}}); err != nil {
+		t.Fatal(err)
+	}
+	h.Leave(p)
+
+	q := NewPeer("b", 1, "A", "#000")
+	if err := h.Join(1, "main.typ", abs, q, 0, epoch); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		m := read(q)
+		if m["type"] == "resume" {
+			break
+		}
+		if m["type"] == "init" {
+			t.Fatalf("se esperaba resume tras recargar el documento: %v", m)
+		}
+	}
+	if m := read(q); m["type"] != "updates" {
+		t.Fatalf("se esperaban las actualizaciones pendientes: %v", m)
+	}
+	h.Leave(q)
+
+	// Si el archivo cambia en disco, la época es otra.
+	if err := os.WriteFile(abs, []byte("otro"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewPeer("c", 1, "A", "#000")
+	if err := h.Join(1, "main.typ", abs, r, 1, epoch); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		m := read(r)
+		if m["type"] == "init" {
+			if m["epoch"] == epoch {
+				t.Fatal("la época debería cambiar si cambió el disco")
+			}
+			break
+		}
+		if m["type"] == "resume" {
+			t.Fatal("no debería reanudar con el disco cambiado")
+		}
 	}
 }

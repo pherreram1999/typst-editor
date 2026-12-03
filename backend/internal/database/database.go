@@ -111,6 +111,17 @@ func createMySQLDatabase(ctx context.Context, dsn string) error {
 }
 
 // redactURL quita de la URL lo que pueda ser secreto, para los mensajes.
+// Target describe a qué base se conecta (sin credenciales), para los logs.
+func Target(o Options) string {
+	if o.Driver == "libsql" {
+		return redactURL(o.URL)
+	}
+	if c, err := mysql.ParseDSN(o.DSN); err == nil {
+		return c.Addr + "/" + c.DBName
+	}
+	return "MariaDB"
+}
+
 func redactURL(s string) string {
 	u, err := url.Parse(s)
 	if err != nil {

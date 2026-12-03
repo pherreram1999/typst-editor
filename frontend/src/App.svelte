@@ -1,8 +1,10 @@
 <script>
   import Logo from './lib/Logo.svelte'
   import { onMount } from 'svelte'
-  import { session, clearSession, leaveGuest, storedToken, forgetAccount } from './lib/session.svelte.js'
-  import { accountRequest, rememberReturn, takeReturn } from './lib/api.js'
+  import { session, clearSession, leaveGuest, storedToken, forgetAccount, rememberUser, rememberedUser } from './lib/session.svelte.js'
+  import { accountRequest, rememberReturn, takeReturn, ApiError } from './lib/api.js'
+  import AppNotices from './lib/AppNotices.svelte'
+  import FirstRun from './lib/FirstRun.svelte'
   import Navbar from './lib/Navbar.svelte'
   import EmailPrompt from './lib/EmailPrompt.svelte'
   import ChangePassword from './lib/ChangePassword.svelte'
@@ -50,9 +52,17 @@
         if (storedToken() === tok) {
           session.account = me
           if (!session.guest) session.user = me
+          rememberUser(me)
         }
-      } catch {
-        if (storedToken() === tok) forgetAccount()
+      } catch (e) {
+        // Sin conexión (o servidor caído): se entra con la última cuenta validada
+        // para seguir trabajando; solo un rechazo del servidor cierra la sesión.
+        const offline = !(e instanceof ApiError) || e.status >= 500
+        const me = offline ? rememberedUser() : null
+        if (me && storedToken() === tok) {
+          session.account = me
+          if (!session.guest) session.user = me
+        } else if (!offline && storedToken() === tok) forgetAccount()
       }
     }
     session.ready = true
@@ -87,6 +97,8 @@
   Las vistas que entran y salen se apilan en la misma celda de grid
   ([grid-area:1/1]) para que la animación no haga saltar el layout.
 -->
+<FirstRun />
+<AppNotices {path} />
 <div class="grid min-h-screen">
   {#if inviteToken}
     {#await loadInvite() then { default: Invite }}

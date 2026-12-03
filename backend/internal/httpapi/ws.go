@@ -29,7 +29,7 @@ type wsIn struct {
 }
 
 // projectWS abre la sesión de edición colaborativa de un archivo.
-// GET /api/projects/{id}/ws?path=main.typ&since=<versión>&token=<jwt>
+// GET /api/projects/{id}/ws?path=main.typ&since=<versión>&epoch=<época>&token=<jwt>
 // (los navegadores no permiten cabeceras en WebSocket: el token va en la URL).
 func (s *Server) projectWS(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -101,7 +101,7 @@ func (s *Server) projectWS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	go s.wsWriter(ctx, c, peer, valid)
 
-	if err := s.hub.Join(p.ID, rel, abs, peer, since); err != nil {
+	if err := s.hub.Join(p.ID, rel, abs, peer, since, q.Get("epoch")); err != nil {
 		msg := "no se pudo abrir el archivo"
 		if errors.Is(err, collab.ErrNotText) || errors.Is(err, collab.ErrTooLarge) {
 			msg = err.Error()

@@ -16,7 +16,7 @@
     }
   }
   const saved = load()
-  let open = $state(saved.open ?? true)
+  let open = $state(saved.open ?? false) // escondida por defecto
   let height = $state(saved.height ?? 180) // px
   let showErrors = $state(true)
   let showWarnings = $state(true)

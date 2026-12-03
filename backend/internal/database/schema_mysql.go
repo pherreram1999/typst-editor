@@ -216,4 +216,11 @@ var mysqlSchema = []string{`CREATE TABLE IF NOT EXISTS users (
   CONSTRAINT fk_email_invites_inviter FOREIGN KEY (invited_by) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT fk_email_invites_accepted FOREIGN KEY (accepted_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+	// Preferencias de cada usuario (objeto JSON; httpapi/preferences.go).
+	`CREATE TABLE IF NOT EXISTS user_preferences (
+  user_id    BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+  data       TEXT      NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_user_preferences_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 }
